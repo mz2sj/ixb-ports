@@ -5,7 +5,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   CONTROLLER,
-  SECRET,
+  controllerKey,
+  rotateRuntime,
   assignPorts,
   buildRuntime,
   compareNodes,
@@ -243,7 +244,7 @@ async function applySubscription(rawUrl) {
   if (!nodes.length) throw new Error('订阅里没有可用节点');
   const nextPortMap = assignPorts(nodes, portMap, snapshot.nodes);
   const upstream = ispUpstream(nodes);
-  fs.writeFileSync(NEXT_FILE, buildRuntime(nodes), { mode: 0o600 });
+  fs.writeFileSync(NEXT_FILE, buildRuntime(nodes, SECRET), { mode: 0o600 });
   testConfig(NEXT_FILE);
   fs.renameSync(NEXT_FILE, RUNTIME_FILE);
 
@@ -376,12 +377,19 @@ process.on('SIGINT', () => { shutdown(); });
 process.on('SIGTERM', () => { shutdown(); });
 
 loadDisk();
+const SECRET = controllerKey(path.join(DATA, 'controller.key'));
 server.listen(WEB_PORT, WEB_HOST, () => {
   console.log(`ixb-ports  http://${WEB_HOST}:${WEB_PORT}`);
   console.log(MIHOMO ? `mihomo     ${MIHOMO}` : 'mihomo     未找到');
   enqueue(async () => {
-    await reclaimStale();
-    if (fs.existsSync(RUNTIME_FILE)) await startMihomo();
+    if (!fs.existsSync(RUNTIME_FILE)) return;
+    const migrated = rotateRuntime(fs.readFileSync(RUNTIME_FILE, 'utf8'), SECRET);
+    if (migrated) {
+      fs.writeFileSync(NEXT_FILE, migrated, { mode: 0o600 });
+      testConfig(NEXT_FILE);
+      fs.renameSync(NEXT_FILE, RUNTIME_FILE);
+    }
+    await startMihomo();
   }).catch((error) => {
     lastError = clipError(error);
     console.error(lastError);

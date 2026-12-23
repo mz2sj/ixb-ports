@@ -1,8 +1,29 @@
 import YAML from 'yaml';
+import fs from 'node:fs';
+import { randomBytes } from 'node:crypto';
 
 export const BASE_PORT = 42001;
 const CONTROLLER = '127.0.0.1:19091';
-const SECRET = 'ixb-ports';
+const newKey = () => randomBytes(32).toString('hex');
+
+export function controllerKey(file) {
+  try {
+    fs.writeFileSync(file, newKey(), { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  fs.chmodSync(file, 0o600);
+  const key = fs.readFileSync(file, 'utf8').trim();
+  if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('控制密钥文件无效，请移走 controller.key 后重启');
+  return key;
+}
+
+export function rotateRuntime(source, key) {
+  const doc = YAML.parse(source);
+  if (doc.secret === key) return null;
+  doc.secret = key;
+  return YAML.stringify(doc);
+}
 
 export function decodeSubscription(buf) {
   let text = Buffer.from(buf).toString('utf8').replace(/^\uFEFF/, '').trim();
@@ -157,7 +178,7 @@ export function ispUpstream(nodes) {
   return { name, candidates };
 }
 
-export function buildRuntime(nodes) {
+export function buildRuntime(nodes, secret = newKey()) {
   const upstream = ispUpstream(nodes);
   const proxies = nodes.map((node) => ({
     ...node.proxy,
@@ -178,7 +199,7 @@ export function buildRuntime(nodes) {
     ipv6: false,
     'find-process-mode': 'off',
     'external-controller': CONTROLLER,
-    secret: SECRET,
+    secret,
     proxies,
     ...(upstream ? {
       'proxy-groups': [{
@@ -217,4 +238,4 @@ export function publicNode(node) {
   };
 }
 
-export { CONTROLLER, SECRET };
+export { CONTROLLER };
