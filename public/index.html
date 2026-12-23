@@ -139,7 +139,7 @@
 
     <section class="card">
       <form id="form">
-        <input id="url" type="url" placeholder="https://example.com/clash.yaml" autocomplete="off" spellcheck="false" required>
+        <input id="url" type="url" placeholder="https://example.com/clash.yaml" autocomplete="off" spellcheck="false">
         <button id="go" type="submit">拉取并启动</button>
       </form>
       <p class="hint">这个页面背后的服务要一直开着。关掉终端后，ixBrowser 里的代理会断开。再次拉取时，同一个节点仍使用原来的端口。</p>
@@ -189,7 +189,7 @@
     const empty = document.querySelector('#empty');
     const copyAll = document.querySelector('#copyAll');
     let current = { nodes: [] };
-    let hydrated = false;
+
     let lastKey = '';
 
     function visibleNodes() {
@@ -232,6 +232,9 @@
     }
 
     function render() {
+      urlInput.required = !current.hasSubscription;
+      urlInput.placeholder = current.hasSubscription ? '已保存订阅，留空刷新或粘贴新链接' : 'https://example.com/clash.yaml';
+      if (!go.disabled) go.textContent = current.hasSubscription ? '刷新或更新订阅' : '拉取并启动';
       const key = JSON.stringify({
         nodes: current.nodes,
         running: current.running,
@@ -297,10 +300,6 @@
     async function load() {
       const response = await fetch('/api/state');
       current = await response.json();
-      if (!hydrated) {
-        if (current.url) urlInput.value = current.url;
-        hydrated = true;
-      }
       render();
     }
 
@@ -310,10 +309,11 @@
       go.textContent = '正在启动…';
       errorBox.hidden = true;
       try {
-        const response = await fetch('/api/subscribe', {
+        const url = urlInput.value.trim();
+        const response = await fetch(url ? '/api/subscribe' : '/api/refresh', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: urlInput.value.trim() }),
+          headers: { 'Content-Type': 'application/json', 'X-IXB-Request': '1' },
+          body: JSON.stringify({ url }),
         });
         const data = await response.json();
         if (!response.ok) {
@@ -321,6 +321,7 @@
           render();
           return;
         }
+        urlInput.value = '';
         current = data;
         render();
       } catch (error) {
@@ -328,7 +329,7 @@
         render();
       } finally {
         go.disabled = false;
-        go.textContent = '拉取并启动';
+        go.textContent = current.hasSubscription ? '刷新或更新订阅' : '拉取并启动';
       }
     });
 

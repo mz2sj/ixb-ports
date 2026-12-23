@@ -1,3 +1,5 @@
+import { timingSafeEqual } from 'node:crypto';
+import { fetchSubscription, SubscriptionError } from './subscription.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -98,52 +100,20 @@ async function reclaimStale() {
   try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
 }
 
-function logTail() {
-  try {
-    return fs.readFileSync(LOG_FILE, 'utf8').trim().split('\n').slice(-12).join('\n');
-  } catch {
-    return '';
-  }
-}
-
 function clipError(error) {
-  return String(error && error.message ? error.message : error).slice(0, 2000);
+  return error instanceof SubscriptionError ? error.message : '操作失败，请检查订阅格式、节点配置和本机服务状态';
 }
 
 function loadDisk() {
+  process.umask(0o077);
   fs.mkdirSync(MIHOMO_DIR, { recursive: true });
+  if (!process.env.IXB_DATA) fs.chmodSync(DATA, 0o700);
+  for (const file of [SETTINGS_FILE, PORTS_FILE, NODES_FILE, LOG_FILE, RUNTIME_FILE, NEXT_FILE]) {
+    if (fs.existsSync(file)) fs.chmodSync(file, 0o600);
+  }
   settings = { url: '', updatedAt: '', ...readJson(SETTINGS_FILE, {}) };
   portMap = { map: {}, next: 42001, ...readJson(PORTS_FILE, {}) };
   snapshot = { updatedAt: '', skipped: [], nodes: [], ...readJson(NODES_FILE, {}) };
-}
-
-function assertUrl(raw) {
-  const text = String(raw || '').trim();
-  let url;
-  try {
-    url = new URL(text);
-  } catch {
-    throw new Error('订阅链接格式不对');
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new Error('只支持 http 或 https 订阅链接');
-  }
-  return url.toString();
-}
-
-async function fetchSubscription(url) {
-  const response = await fetch(url, {
-    redirect: 'follow',
-    headers: {
-      'User-Agent': 'clash-meta/1.19.33',
-      Accept: 'text/yaml,application/yaml,text/plain,*/*',
-    },
-    signal: AbortSignal.timeout(25000),
-  });
-  if (!response.ok) throw new Error(`订阅下载失败：HTTP ${response.status}`);
-  const buf = Buffer.from(await response.arrayBuffer());
-  if (buf.length > 5_000_000) throw new Error('订阅内容过大');
-  return buf;
 }
 
 function testConfig(file) {
@@ -185,12 +155,12 @@ async function waitReady(child) {
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     if (child.exitCode !== null || child.signalCode) {
-      throw new Error(logTail() || `mihomo 退出了（${child.exitCode ?? child.signalCode}）`);
+      throw new Error(`mihomo 退出了（${child.exitCode ?? child.signalCode}）`);
     }
     if (await probeController()) return;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  throw new Error(logTail() || 'mihomo 没有在 8 秒内启动');
+  throw new Error('mihomo 没有在 8 秒内启动');
 }
 
 async function startMihomo() {
@@ -213,7 +183,7 @@ async function startMihomo() {
   child.on('exit', (code, signal) => {
     if (proc !== child) return;
     proc = null;
-    if (code) lastError = logTail() || `mihomo 退出了（${code}${signal ? ` ${signal}` : ''}）`;
+    if (code) lastError = `mihomo 退出了（${code}${signal ? ` ${signal}` : ''}）`;
   });
   try {
     await waitReady(child);
@@ -235,9 +205,8 @@ function cleanEnv(env) {
 
 async function applySubscription(rawUrl) {
   if (!MIHOMO) throw new Error('找不到 mihomo。可以执行 brew install mihomo，或设置 MIHOMO_BIN。');
-  const url = assertUrl(rawUrl);
-  settings.url = url;
-  writeJson(SETTINGS_FILE, settings);
+  const url = String(rawUrl || "").trim();
+
 
   const body = await fetchSubscription(url);
   const { nodes, skipped } = prepareProxies(decodeSubscription(body));
@@ -254,7 +223,7 @@ async function applySubscription(rawUrl) {
     updatedAt, skipped, nodes: nodes.map(publicNode),
     upstream: upstream ? { group: upstream.name, candidateCount: upstream.candidates.length } : null,
   };
-  settings.updatedAt = updatedAt;
+  settings = { url, updatedAt };
   writeJson(PORTS_FILE, portMap);
   writeJson(NODES_FILE, snapshot);
   writeJson(SETTINGS_FILE, settings);
@@ -264,7 +233,7 @@ async function applySubscription(rawUrl) {
 
 function state() {
   return {
-    url: settings.url || '',
+    hasSubscription: Boolean(settings.url),
     running: Boolean(proc && proc.exitCode === null && !proc.signalCode),
     pid: proc && proc.exitCode === null ? proc.pid : null,
     error: lastError,
@@ -330,6 +299,22 @@ async function readBody(req) {
 
 const server = http.createServer(async (req, res) => {
   try {
+    const host = WEB_HOST + ':' + server.address().port;
+    const origin = 'http://' + host;
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.headers.host !== host ||
+        (req.headers.origin !== undefined && req.headers.origin !== origin) ||
+        (req.method === 'POST' && (req.headers['x-ixb-request'] !== '1' ||
+          req.headers['content-type']?.split(';')[0] !== 'application/json'))) {
+      return sendJson(res, 403, { error: '请求来源或格式不允许' });
+    }
+    const auth = Buffer.from(req.headers.authorization || '');
+    if (auth.length !== expectedAuth.length || !timingSafeEqual(auth, expectedAuth)) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="ixb-ports"');
+      return sendJson(res, 401, { error: '需要管理密码' });
+    }
     const url = new URL(req.url || '/', `http://${WEB_HOST}`);
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
       const html = fs.readFileSync(INDEX_FILE);
@@ -359,8 +344,7 @@ const server = http.createServer(async (req, res) => {
     }
     sendJson(res, 404, { error: '没有这个地址' });
   } catch (error) {
-    lastError = clipError(error);
-    sendJson(res, 400, { error: lastError, ...state(), error: lastError });
+    sendJson(res, 400, { error: clipError(error) });
   }
 });
 
@@ -377,9 +361,11 @@ process.on('SIGINT', () => { shutdown(); });
 process.on('SIGTERM', () => { shutdown(); });
 
 loadDisk();
+const adminKey = controllerKey(path.join(DATA, 'admin.key'));
+const expectedAuth = Buffer.from('Basic ' + Buffer.from('admin:' + adminKey).toString('base64'));
 const SECRET = controllerKey(path.join(DATA, 'controller.key'));
 server.listen(WEB_PORT, WEB_HOST, () => {
-  console.log(`ixb-ports  http://${WEB_HOST}:${WEB_PORT}`);
+  console.log(`ixb-ports  http://${WEB_HOST}:${server.address().port}`);
   console.log(MIHOMO ? `mihomo     ${MIHOMO}` : 'mihomo     未找到');
   enqueue(async () => {
     if (!fs.existsSync(RUNTIME_FILE)) return;
